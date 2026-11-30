@@ -1,0 +1,598 @@
+// Package service is the gRPC implementation of WorkspaceService: workspaces (personal and family), members and
+// invitations. It knows nothing about the apps that use a workspace.
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"net/mail"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/huponx/gocommon/apperror"
+	"github.com/huponx/gocommon/authn"
+	"github.com/huponx/gocommon/grpcserver"
+	workspacev1 "github.com/huponx/protogen/go/workspace/v1"
+	"github.com/huponx/workspace/internal/store"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// Permissions is the rule of every method, read from the authz.v1.rule options of workspace.proto. It is deny by
+// default: an RPC without a rule is closed, and TestCoverage fails the build for it.
+var Permissions = grpcserver.PermissionsFromProto(workspacev1.File_workspace_v1_workspace_proto, workspacev1.File_workspace_v1_permissions_proto)
+
+// Reasons a client may want to recognize.
+const (
+	ReasonMaxWorkspaces     = "max_workspaces_reached"
+	ReasonMaxMembers        = "max_members_reached"
+	ReasonOwnerMustTransfer = "owner_must_transfer"
+	ReasonAlreadyMember     = "already_member"
+	ReasonAlreadyInvited    = "already_invited"
+	ReasonInviteUnavailable = "invite_unavailable"
+)
+
+const maxNameLen = 100
+
+// Store is what the service needs from the database; *store.Store implements it.
+type Store interface {
+	EnsurePersonal(ctx context.Context, userID string) (store.Workspace, error)
+	ListWorkspaces(ctx context.Context, userID string) ([]store.Workspace, error)
+	GetWorkspace(ctx context.Context, workspaceID, userID string) (store.Workspace, error)
+	CreateFamily(ctx context.Context, userID, name string, maxFamilies int) (store.Workspace, error)
+	Rename(ctx context.Context, workspaceID, name string) error
+	DeleteFamily(ctx context.Context, workspaceID string) error
+	Role(ctx context.Context, workspaceID, userID string) (role, kind string, err error)
+	ListMembers(ctx context.Context, workspaceID string) ([]store.Member, error)
+	SetRole(ctx context.Context, workspaceID, userID, role string) error
+	TransferOwnership(ctx context.Context, workspaceID, from, to string) error
+	RemoveMember(ctx context.Context, workspaceID, userID string) (bool, error)
+	CreateInvite(ctx context.Context, n store.NewInvite) (store.Invite, error)
+	ListInvites(ctx context.Context, workspaceID string) ([]store.Invite, error)
+	GetInvite(ctx context.Context, workspaceID, inviteID string) (store.Invite, error)
+	RevokeInvite(ctx context.Context, workspaceID, inviteID string) error
+	ReplaceToken(ctx context.Context, workspaceID, inviteID string, tokenHash []byte, expiresAt time.Time) (store.Invite, error)
+	AcceptInvite(ctx context.Context, tokenHash []byte, userID string, maxFamilies, maxMembers int) (store.Workspace, error)
+}
+
+// InviteMail is what an invitation e-mail needs.
+type InviteMail struct {
+	InviteID  string
+	To        string
+	Link      string
+	Workspace string
+	Inviter   string
+	ExpiresIn time.Duration
+	Resend    bool
+}
+
+// Mailer sends the e-mail of an invitation (courier). Nil: nothing is sent.
+type Mailer interface {
+	SendInvite(ctx context.Context, m InviteMail) error
+}
+
+// Config is the part of the configuration the service uses.
+type Config struct {
+	// Link builds the URL of an invitation from its token.
+	Link          func(token string) string
+	InviteTTL     time.Duration
+	MaxFamilies   int
+	MaxMembers    int
+	InvitesPerDay int
+}
+
+// Service implements workspacev1.WorkspaceServiceServer.
+type Service struct {
+	workspacev1.UnimplementedWorkspaceServiceServer
+	st     Store
+	cfg    Config
+	mailer Mailer
+	now    func() time.Time
+}
+
+// New builds the service. mailer may be nil.
+func New(st Store, cfg Config, mailer Mailer) *Service {
+	return &Service{st: st, cfg: cfg, mailer: mailer, now: time.Now}
+}
+
+// ---- workspaces ----
+
+func (s *Service) ListWorkspaces(ctx context.Context, _ *workspacev1.ListWorkspacesRequest) (*workspacev1.ListWorkspacesResponse, error) {
+	user, err := authn.RequireUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.st.EnsurePersonal(ctx, user); err != nil {
+		return nil, internal(err)
+	}
+	list, err := s.st.ListWorkspaces(ctx, user)
+	if err != nil {
+		return nil, internal(err)
+	}
+	out := &workspacev1.ListWorkspacesResponse{}
+	for _, w := range list {
+		out.Workspaces = append(out.Workspaces, workspaceMsg(w))
+	}
+	return out, nil
+}
+
+func (s *Service) GetMembership(ctx context.Context, req *workspacev1.GetMembershipRequest) (*workspacev1.GetMembershipResponse, error) {
+	user, err := authn.RequireUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	role, kind, err := s.st.Role(ctx, req.GetWorkspaceId(), user)
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	return &workspacev1.GetMembershipResponse{Role: roleEnum(role), Kind: kindEnum(kind)}, nil
+}
+
+func (s *Service) CreateWorkspace(ctx context.Context, req *workspacev1.CreateWorkspaceRequest) (*workspacev1.CreateWorkspaceResponse, error) {
+	user, err := authn.RequireUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	name, err := cleanName(req.GetName())
+	if err != nil {
+		return nil, err
+	}
+	w, err := s.st.CreateFamily(ctx, user, name, s.cfg.MaxFamilies)
+	if err != nil {
+		if errors.Is(err, store.ErrLimit) {
+			return nil, apperror.FailedPrecondition("you are in too many family workspaces").WithReason(ReasonMaxWorkspaces)
+		}
+		return nil, internal(err)
+	}
+	return &workspacev1.CreateWorkspaceResponse{Workspace: workspaceMsg(w)}, nil
+}
+
+func (s *Service) UpdateWorkspace(ctx context.Context, req *workspacev1.UpdateWorkspaceRequest) (*workspacev1.UpdateWorkspaceResponse, error) {
+	user, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindFamily {
+		return nil, apperror.FailedPrecondition("the personal workspace cannot be renamed")
+	}
+	if role != store.RoleOwner && role != store.RoleAdmin {
+		return nil, apperror.PermissionDenied("only an owner or an admin renames the workspace")
+	}
+	name, err := cleanName(req.GetName())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.st.Rename(ctx, req.GetWorkspaceId(), name); err != nil {
+		return nil, mapNotFound(err)
+	}
+	w, err := s.st.GetWorkspace(ctx, req.GetWorkspaceId(), user)
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	return &workspacev1.UpdateWorkspaceResponse{Workspace: workspaceMsg(w)}, nil
+}
+
+func (s *Service) DeleteWorkspace(ctx context.Context, req *workspacev1.DeleteWorkspaceRequest) (*workspacev1.DeleteWorkspaceResponse, error) {
+	_, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindFamily {
+		return nil, apperror.FailedPrecondition("the personal workspace cannot be deleted")
+	}
+	if role != store.RoleOwner {
+		return nil, apperror.PermissionDenied("only the owner deletes the workspace")
+	}
+	if err := s.st.DeleteFamily(ctx, req.GetWorkspaceId()); err != nil {
+		return nil, mapNotFound(err)
+	}
+	return &workspacev1.DeleteWorkspaceResponse{}, nil
+}
+
+// ---- members ----
+
+func (s *Service) ListMembers(ctx context.Context, req *workspacev1.ListMembersRequest) (*workspacev1.ListMembersResponse, error) {
+	if _, _, _, err := s.caller(ctx, req.GetWorkspaceId()); err != nil {
+		return nil, err
+	}
+	list, err := s.st.ListMembers(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, internal(err)
+	}
+	out := &workspacev1.ListMembersResponse{}
+	for _, m := range list {
+		out.Members = append(out.Members, memberMsg(m))
+	}
+	return out, nil
+}
+
+func (s *Service) UpdateMemberRole(ctx context.Context, req *workspacev1.UpdateMemberRoleRequest) (*workspacev1.UpdateMemberRoleResponse, error) {
+	_, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindFamily || role != store.RoleOwner {
+		return nil, apperror.PermissionDenied("only the owner of a family changes roles")
+	}
+	target := roleName(req.GetRole())
+	if target != store.RoleAdmin && target != store.RoleMember {
+		return nil, apperror.InvalidArgument("the role must be admin or member")
+	}
+	if err := s.st.SetRole(ctx, req.GetWorkspaceId(), req.GetUserId(), target); err != nil {
+		return nil, mapNotFound(err)
+	}
+	members, err := s.st.ListMembers(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, internal(err)
+	}
+	for _, m := range members {
+		if m.UserID == req.GetUserId() {
+			return &workspacev1.UpdateMemberRoleResponse{Member: memberMsg(m)}, nil
+		}
+	}
+	return nil, apperror.NotFound("member not found")
+}
+
+func (s *Service) TransferOwnership(ctx context.Context, req *workspacev1.TransferOwnershipRequest) (*workspacev1.TransferOwnershipResponse, error) {
+	user, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindFamily || role != store.RoleOwner {
+		return nil, apperror.PermissionDenied("only the owner of a family transfers it")
+	}
+	if req.GetUserId() == user {
+		return nil, apperror.InvalidArgument("choose another member")
+	}
+	if err := s.st.TransferOwnership(ctx, req.GetWorkspaceId(), user, req.GetUserId()); err != nil {
+		return nil, mapNotFound(err)
+	}
+	return &workspacev1.TransferOwnershipResponse{}, nil
+}
+
+func (s *Service) RemoveMember(ctx context.Context, req *workspacev1.RemoveMemberRequest) (*workspacev1.RemoveMemberResponse, error) {
+	user, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindFamily {
+		return nil, apperror.FailedPrecondition("the personal workspace has no other members")
+	}
+	if req.GetUserId() == user {
+		return nil, apperror.InvalidArgument("use LeaveWorkspace to leave")
+	}
+	if role != store.RoleOwner && role != store.RoleAdmin {
+		return nil, apperror.PermissionDenied("only an owner or an admin removes members")
+	}
+	targetRole, _, err := s.st.Role(ctx, req.GetWorkspaceId(), req.GetUserId())
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	// The owner removes anyone else; an admin removes plain members only.
+	if role == store.RoleAdmin && targetRole != store.RoleMember {
+		return nil, apperror.PermissionDenied("an admin removes members only")
+	}
+	if _, err := s.st.RemoveMember(ctx, req.GetWorkspaceId(), req.GetUserId()); err != nil {
+		return nil, mapNotFound(err)
+	}
+	return &workspacev1.RemoveMemberResponse{}, nil
+}
+
+func (s *Service) LeaveWorkspace(ctx context.Context, req *workspacev1.LeaveWorkspaceRequest) (*workspacev1.LeaveWorkspaceResponse, error) {
+	user, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindFamily {
+		return nil, apperror.FailedPrecondition("the personal workspace cannot be left")
+	}
+	if role == store.RoleOwner {
+		members, err := s.st.ListMembers(ctx, req.GetWorkspaceId())
+		if err != nil {
+			return nil, internal(err)
+		}
+		if len(members) > 1 {
+			return nil, apperror.FailedPrecondition("transfer the ownership before leaving").WithReason(ReasonOwnerMustTransfer)
+		}
+	}
+	if _, err := s.st.RemoveMember(ctx, req.GetWorkspaceId(), user); err != nil {
+		return nil, mapNotFound(err)
+	}
+	return &workspacev1.LeaveWorkspaceResponse{}, nil
+}
+
+// ---- invitations ----
+
+func (s *Service) CreateInvite(ctx context.Context, req *workspacev1.CreateInviteRequest) (*workspacev1.CreateInviteResponse, error) {
+	user, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindFamily {
+		return nil, apperror.FailedPrecondition("the personal workspace cannot be shared")
+	}
+	if role != store.RoleOwner && role != store.RoleAdmin {
+		return nil, apperror.PermissionDenied("only an owner or an admin invites")
+	}
+	target := roleName(req.GetRole())
+	if target != store.RoleAdmin && target != store.RoleMember {
+		return nil, apperror.InvalidArgument("the role must be admin or member")
+	}
+	if target == store.RoleAdmin && role != store.RoleOwner {
+		return nil, apperror.PermissionDenied("only the owner invites an admin")
+	}
+	email, err := cleanEmail(req.GetEmail())
+	if err != nil {
+		return nil, err
+	}
+	token, hash, err := newToken()
+	if err != nil {
+		return nil, internal(err)
+	}
+	inv, err := s.st.CreateInvite(ctx, store.NewInvite{
+		WorkspaceID: req.GetWorkspaceId(), Role: target, Email: email, CreatedBy: user, TokenHash: hash,
+		ExpiresAt: s.now().Add(s.cfg.InviteTTL), MaxMembers: s.cfg.MaxMembers, PerDay: s.cfg.InvitesPerDay,
+	})
+	if err != nil {
+		return nil, mapInviteErr(err)
+	}
+	link := s.cfg.Link(token)
+	s.sendMail(ctx, inv, req.GetWorkspaceId(), user, link, false)
+	return &workspacev1.CreateInviteResponse{Invite: inviteMsg(inv, s.now()), Link: link}, nil
+}
+
+func (s *Service) ListInvites(ctx context.Context, req *workspacev1.ListInvitesRequest) (*workspacev1.ListInvitesResponse, error) {
+	_, role, _, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if role != store.RoleOwner && role != store.RoleAdmin {
+		return nil, apperror.PermissionDenied("only an owner or an admin sees the invitations")
+	}
+	list, err := s.st.ListInvites(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, internal(err)
+	}
+	out := &workspacev1.ListInvitesResponse{}
+	for _, i := range list {
+		out.Invites = append(out.Invites, inviteMsg(i, s.now()))
+	}
+	return out, nil
+}
+
+func (s *Service) RevokeInvite(ctx context.Context, req *workspacev1.RevokeInviteRequest) (*workspacev1.RevokeInviteResponse, error) {
+	_, role, _, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if role != store.RoleOwner && role != store.RoleAdmin {
+		return nil, apperror.PermissionDenied("only an owner or an admin revokes invitations")
+	}
+	if err := s.st.RevokeInvite(ctx, req.GetWorkspaceId(), req.GetInviteId()); err != nil {
+		return nil, mapNotFound(err)
+	}
+	return &workspacev1.RevokeInviteResponse{}, nil
+}
+
+func (s *Service) ResendInvite(ctx context.Context, req *workspacev1.ResendInviteRequest) (*workspacev1.ResendInviteResponse, error) {
+	user, role, _, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if role != store.RoleOwner && role != store.RoleAdmin {
+		return nil, apperror.PermissionDenied("only an owner or an admin resends invitations")
+	}
+	old, err := s.st.GetInvite(ctx, req.GetWorkspaceId(), req.GetInviteId())
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	if old.Role == store.RoleAdmin && role != store.RoleOwner {
+		return nil, apperror.PermissionDenied("only the owner handles an admin invitation")
+	}
+	token, hash, err := newToken()
+	if err != nil {
+		return nil, internal(err)
+	}
+	inv, err := s.st.ReplaceToken(ctx, req.GetWorkspaceId(), req.GetInviteId(), hash, s.now().Add(s.cfg.InviteTTL))
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	link := s.cfg.Link(token)
+	s.sendMail(ctx, inv, req.GetWorkspaceId(), user, link, true)
+	return &workspacev1.ResendInviteResponse{Invite: inviteMsg(inv, s.now()), Link: link}, nil
+}
+
+func (s *Service) AcceptInvite(ctx context.Context, req *workspacev1.AcceptInviteRequest) (*workspacev1.AcceptInviteResponse, error) {
+	user, err := authn.RequireUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	token := strings.TrimSpace(req.GetToken())
+	if token == "" || len(token) > 200 {
+		return nil, errInviteUnavailable()
+	}
+	sum := sha256.Sum256([]byte(token))
+	w, err := s.st.AcceptInvite(ctx, sum[:], user, s.cfg.MaxFamilies, s.cfg.MaxMembers)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInviteUnavailable):
+			return nil, errInviteUnavailable()
+		case errors.Is(err, store.ErrLimit):
+			return nil, apperror.FailedPrecondition("the family or your account has reached its limit").WithReason(ReasonMaxMembers)
+		}
+		return nil, internal(err)
+	}
+	return &workspacev1.AcceptInviteResponse{Workspace: workspaceMsg(w)}, nil
+}
+
+// ---- helpers ----
+
+// caller returns the user and the membership of the caller; a non-member gets NotFound, like an unknown id.
+func (s *Service) caller(ctx context.Context, workspaceID string) (user, role, kind string, err error) {
+	user, err = authn.RequireUser(ctx)
+	if err != nil {
+		return "", "", "", err
+	}
+	role, kind, err = s.st.Role(ctx, workspaceID, user)
+	if err != nil {
+		return "", "", "", mapNotFound(err)
+	}
+	return user, role, kind, nil
+}
+
+// sendMail sends the e-mail of an invitation that has an address. A failure is logged by the mailer and never fails
+// the call: the invitation exists, its link is returned to the inviter and Resend tries again.
+func (s *Service) sendMail(ctx context.Context, inv store.Invite, workspaceID, inviterID, link string, resend bool) {
+	if s.mailer == nil || inv.Email == "" {
+		return
+	}
+	var wsName, inviter string
+	if w, err := s.st.GetWorkspace(ctx, workspaceID, inviterID); err == nil {
+		wsName = w.Name
+	}
+	if members, err := s.st.ListMembers(ctx, workspaceID); err == nil {
+		for _, m := range members {
+			if m.UserID == inviterID {
+				inviter = m.Name
+				if inviter == "" {
+					inviter = m.Email
+				}
+			}
+		}
+	}
+	_ = s.mailer.SendInvite(ctx, InviteMail{
+		InviteID: inv.ID, To: inv.Email, Link: link, Workspace: wsName, Inviter: inviter, ExpiresIn: s.cfg.InviteTTL, Resend: resend,
+	})
+}
+
+func newToken() (token string, hash []byte, err error) {
+	b := make([]byte, 32)
+	if _, err = rand.Read(b); err != nil {
+		return "", nil, err
+	}
+	token = base64.RawURLEncoding.EncodeToString(b)
+	sum := sha256.Sum256([]byte(token))
+	return token, sum[:], nil
+}
+
+func cleanName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > maxNameLen {
+		return "", apperror.InvalidArgument("the name must have 1 to 100 characters")
+	}
+	return name, nil
+}
+
+// cleanEmail validates and lower-cases an optional e-mail.
+func cleanEmail(email string) (string, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return "", nil
+	}
+	a, err := mail.ParseAddress(email)
+	if err != nil || a.Address != email || !strings.Contains(email, "@") || len(email) > 254 || strings.ContainsAny(email, " <>") {
+		return "", apperror.InvalidArgument("the e-mail is not valid")
+	}
+	return email, nil
+}
+
+func errInviteUnavailable() error {
+	return apperror.NotFound("this invitation is not available for your account").WithReason(ReasonInviteUnavailable)
+}
+
+func mapInviteErr(err error) error {
+	switch {
+	case errors.Is(err, store.ErrLimit):
+		return apperror.FailedPrecondition("the family is full or made too many invitations today").WithReason(ReasonMaxMembers)
+	case errors.Is(err, store.ErrAlreadyMember):
+		return apperror.AlreadyExists("this e-mail is a member already").WithReason(ReasonAlreadyMember)
+	case errors.Is(err, store.ErrAlreadyInvited):
+		return apperror.AlreadyExists("this e-mail has a pending invitation").WithReason(ReasonAlreadyInvited)
+	}
+	return internal(err)
+}
+
+func mapNotFound(err error) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return apperror.NotFound("not found")
+	}
+	return internal(err)
+}
+
+func internal(err error) error {
+	var ae *apperror.Error
+	if errors.As(err, &ae) {
+		return err
+	}
+	return apperror.Wrap(codes.Internal, "internal error", err)
+}
+
+func kindEnum(k string) workspacev1.WorkspaceKind {
+	switch k {
+	case store.KindPersonal:
+		return workspacev1.WorkspaceKind_WORKSPACE_KIND_PERSONAL
+	case store.KindFamily:
+		return workspacev1.WorkspaceKind_WORKSPACE_KIND_FAMILY
+	}
+	return workspacev1.WorkspaceKind_WORKSPACE_KIND_UNSPECIFIED
+}
+
+func roleEnum(r string) workspacev1.WorkspaceRole {
+	switch r {
+	case store.RoleOwner:
+		return workspacev1.WorkspaceRole_WORKSPACE_ROLE_OWNER
+	case store.RoleAdmin:
+		return workspacev1.WorkspaceRole_WORKSPACE_ROLE_ADMIN
+	case store.RoleMember:
+		return workspacev1.WorkspaceRole_WORKSPACE_ROLE_MEMBER
+	}
+	return workspacev1.WorkspaceRole_WORKSPACE_ROLE_UNSPECIFIED
+}
+
+func roleName(r workspacev1.WorkspaceRole) string {
+	switch r {
+	case workspacev1.WorkspaceRole_WORKSPACE_ROLE_OWNER:
+		return store.RoleOwner
+	case workspacev1.WorkspaceRole_WORKSPACE_ROLE_ADMIN:
+		return store.RoleAdmin
+	case workspacev1.WorkspaceRole_WORKSPACE_ROLE_MEMBER:
+		return store.RoleMember
+	}
+	return ""
+}
+
+func workspaceMsg(w store.Workspace) *workspacev1.Workspace {
+	return &workspacev1.Workspace{
+		Id: w.ID, Kind: kindEnum(w.Kind), Name: w.Name, Role: roleEnum(w.Role), MemberCount: int32(w.MemberCount),
+		CreatedAt: timestamppb.New(w.CreatedAt),
+	}
+}
+
+func memberMsg(m store.Member) *workspacev1.Member {
+	return &workspacev1.Member{
+		UserId: m.UserID, Email: m.Email, DisplayName: m.Name, Role: roleEnum(m.Role), JoinedAt: timestamppb.New(m.JoinedAt),
+	}
+}
+
+func inviteStatus(i store.Invite, now time.Time) workspacev1.InviteStatus {
+	switch {
+	case i.UsedAt != nil:
+		return workspacev1.InviteStatus_INVITE_STATUS_ACCEPTED
+	case i.RevokedAt != nil:
+		return workspacev1.InviteStatus_INVITE_STATUS_REVOKED
+	case !i.ExpiresAt.After(now):
+		return workspacev1.InviteStatus_INVITE_STATUS_EXPIRED
+	}
+	return workspacev1.InviteStatus_INVITE_STATUS_PENDING
+}
+
+func inviteMsg(i store.Invite, now time.Time) *workspacev1.Invite {
+	return &workspacev1.Invite{
+		Id: i.ID, Role: roleEnum(i.Role), Email: i.Email, Status: inviteStatus(i, now), CreatedBy: i.CreatedBy,
+		CreatedAt: timestamppb.New(i.CreatedAt), ExpiresAt: timestamppb.New(i.ExpiresAt), AcceptedBy: i.UsedBy,
+	}
+}

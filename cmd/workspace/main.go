@@ -1,0 +1,191 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/huponx/gocommon/config"
+	"github.com/huponx/gocommon/grpcclient"
+	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/jwtx"
+	"github.com/huponx/gocommon/logging"
+	gometrics "github.com/huponx/gocommon/metrics"
+	"github.com/huponx/gocommon/notifyclient"
+	"github.com/huponx/gocommon/permsync"
+	"github.com/huponx/gocommon/tlsconfig"
+	"github.com/huponx/gocommon/tokenexchange"
+	identityv1 "github.com/huponx/protogen/go/identity/v1"
+	workspacev1 "github.com/huponx/protogen/go/workspace/v1"
+	"github.com/huponx/workspace/internal/appconfig"
+	"github.com/huponx/workspace/internal/jobs"
+	"github.com/huponx/workspace/internal/mailer"
+	"github.com/huponx/workspace/internal/service"
+	"github.com/huponx/workspace/internal/store"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+)
+
+func main() {
+	cfg := config.MustLoad[appconfig.Workspace]()
+	if err := cfg.Validate(); err != nil {
+		panic(err)
+	}
+	log, err := logging.New(logging.Config{Level: cfg.Level, Encoding: cfg.Encoding, Service: serviceName(cfg.Service), Env: cfg.Env})
+	if err != nil {
+		panic(err)
+	}
+	defer logging.Sync(log)
+
+	reg := gometrics.NewRegistry()
+	rpc := gometrics.NewRPC(reg)
+	defer gometrics.Serve(cfg.MetricsAddr, reg, log)()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	st, err := store.New(ctx, cfg.Postgres.URL())
+	if err != nil {
+		log.Fatal("postgres", zap.Error(err))
+	}
+	defer st.Close()
+
+	// gRPC API: the JWTs identity issues for this service (aud workspace), exchanged by gatekeeper or by an app service
+	jwksClient, err := tlsconfig.HTTPClientForURL(cfg.JWKSURL, cfg.ClientTLS(), 5*time.Second)
+	if err != nil {
+		log.Fatal("jwks tls", zap.Error(err))
+	}
+	keys, err := jwtx.NewRemoteKeySet(jwtx.RemoteKeySetConfig{URL: cfg.JWKSURL, HTTPClient: jwksClient})
+	if err != nil {
+		log.Fatal("jwks", zap.Error(err))
+	}
+	verifier, err := jwtx.NewVerifier(jwtx.VerifierConfig{Issuer: cfg.Issuer, Audience: cfg.AuthAudience, Keys: keys})
+	if err != nil {
+		log.Fatal("jwt verifier", zap.Error(err))
+	}
+
+	grpcOpts := []grpcserver.Option{
+		grpcserver.WithLogger(log),
+		grpcserver.WithMetrics(rpc),
+		grpcserver.WithReflection(cfg.IsLocal()),
+		grpcserver.WithJWTAuth(verifier),
+		grpcserver.WithMethodPermissions(service.Permissions),
+	}
+	if t := cfg.ServerTLS(); t.Enabled() {
+		tc, err := tlsconfig.Server(t)
+		if err != nil {
+			log.Fatal("grpc tls", zap.Error(err))
+		}
+		grpcOpts = append(grpcOpts, grpcserver.WithTLS(tc))
+		log.Info("grpc serves TLS", zap.String("cert", t.CertFile))
+	}
+	srv := grpcserver.New(grpcOpts...)
+
+	var mail service.Mailer
+	if cfg.CourierTarget != "" {
+		client, closeCourier, err := notifyclient.Dial(ctx, notifyclient.DialConfig{
+			Target: cfg.CourierTarget, TokenFile: cfg.CourierTokenFile, Timeout: 10 * time.Second,
+			Secure: !cfg.CourierInsecure, TLS: cfg.ClientTLS(), Logger: log,
+		})
+		if err != nil {
+			log.Fatal("courier", zap.Error(err))
+		}
+		defer closeCourier()
+		mail = &mailer.Courier{Client: client, Log: log}
+	} else {
+		log.Warn("WORKSPACE_COURIER_TARGET is not set: invitations with an e-mail are created but not sent")
+	}
+
+	svc := service.New(st, service.Config{
+		Link: cfg.Link, InviteTTL: cfg.InviteTTL, MaxFamilies: cfg.MaxFamilies, MaxMembers: cfg.MaxMembers, InvitesPerDay: cfg.InvitesPerDay,
+	}, mail)
+	workspacev1.RegisterWorkspaceServiceServer(srv.GRPC, svc)
+
+	var registrar permsync.Registrar
+	if cfg.IdentityAddr != "" {
+		tokenClient, err := tlsconfig.HTTPClientForURL(cfg.TokenURL, cfg.ClientTLS(), 5*time.Second)
+		if err != nil {
+			log.Fatal("token endpoint tls", zap.Error(err))
+		}
+		exch, err := tokenexchange.New(tokenexchange.Config{TokenURL: cfg.TokenURL, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, HTTPClient: tokenClient})
+		if err != nil {
+			log.Fatal("token exchange", zap.Error(err))
+		}
+		// the permissions of this service: identity, called as the service itself
+		regConn, err := grpcclient.Dial(ctx, cfg.IdentityAddr, append(identityTLS(cfg),
+			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.IdentityInsecure),
+			grpcclient.WithServiceToken(exch, cfg.IdentityAudience))...)
+		if err != nil {
+			log.Fatal("identity client", zap.Error(err))
+		}
+		defer regConn.Close()
+		registrar = identityv1.NewIdentityServiceClient(regConn)
+	}
+
+	lis, err := net.Listen("tcp", cfg.Addr())
+	if err != nil {
+		log.Fatal("listen", zap.Error(err), zap.String("addr", cfg.Addr()))
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("workspace grpc listening", zap.String("addr", cfg.Addr()))
+		errCh <- srv.GRPC.Serve(lis)
+	}()
+
+	// Not ready until identity has the permissions of this service (see dictionary for the reasoning).
+	if registrar != nil {
+		srv.SetServing("", false)
+		if err := permsync.RegisterWithRetry(ctx, log, registrar, "workspace", cfg.PermissionsSyncTimeout,
+			workspacev1.File_workspace_v1_permissions_proto); err != nil {
+			if ctx.Err() == nil {
+				log.Error("permission sync", zap.Error(err))
+				os.Exit(1)
+			}
+		}
+		srv.SetServing("", true)
+	} else {
+		log.Warn("WORKSPACE_IDENTITY_ADDR is not set: the permissions of the workspace service are not registered with identity")
+	}
+
+	// The periodic jobs run inside the API (no separate worker): they are idempotent, so every replica may run them.
+	list := []jobs.Job{
+		{Name: "purge-invites", Every: cfg.InvitePurgeEvery, Run: func(ctx context.Context) (int64, error) { return st.PurgeInvites(ctx, cfg.InviteRetention) }},
+	}
+	loops := make(chan struct{})
+	go func() { jobs.Run(ctx, log, list...); close(loops) }()
+
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			log.Error("serve", zap.Error(err))
+		}
+	}
+	shutCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	srv.Stop(shutCtx)
+	select {
+	case <-loops:
+	case <-shutCtx.Done():
+		log.Warn("the jobs did not stop in time")
+	}
+}
+
+func serviceName(name string) string {
+	if name == "" || name == "app" {
+		return "workspace"
+	}
+	return name
+}
+
+// identityTLS is the TLS option of the identity dial, none while WORKSPACE_IDENTITY_INSECURE is true.
+func identityTLS(cfg appconfig.Workspace) []grpcclient.Option {
+	if cfg.IdentityInsecure {
+		return nil
+	}
+	return []grpcclient.Option{grpcclient.WithTLSFiles(cfg.ClientTLS())}
+}
