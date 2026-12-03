@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/huponx/gocommon/billingclient"
 	"github.com/huponx/gocommon/config"
 	"github.com/huponx/gocommon/grpcclient"
 	"github.com/huponx/gocommon/grpcserver"
@@ -106,15 +107,19 @@ func main() {
 	workspacev1.RegisterWorkspaceServiceServer(srv.GRPC, svc)
 
 	var registrar permsync.Registrar
-	if cfg.IdentityAddr != "" {
+	// The exchange client of this service: it signs in as workspace-dev to call identity (permissions) and billing (guard).
+	var exch *tokenexchange.Client
+	if cfg.IdentityAddr != "" || cfg.BillingAddr != "" {
 		tokenClient, err := tlsconfig.HTTPClientForURL(cfg.TokenURL, cfg.ClientTLS(), 5*time.Second)
 		if err != nil {
 			log.Fatal("token endpoint tls", zap.Error(err))
 		}
-		exch, err := tokenexchange.New(tokenexchange.Config{TokenURL: cfg.TokenURL, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, HTTPClient: tokenClient})
+		exch, err = tokenexchange.New(tokenexchange.Config{TokenURL: cfg.TokenURL, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, HTTPClient: tokenClient})
 		if err != nil {
 			log.Fatal("token exchange", zap.Error(err))
 		}
+	}
+	if cfg.IdentityAddr != "" {
 		// the permissions of this service: identity, called as the service itself
 		regConn, err := grpcclient.Dial(ctx, cfg.IdentityAddr, append(identityTLS(cfg),
 			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.IdentityInsecure),
@@ -124,6 +129,20 @@ func main() {
 		}
 		defer regConn.Close()
 		registrar = identityv1.NewIdentityServiceClient(regConn)
+	}
+	// Optional guard: a member who still owns shared bills or templates cannot leave or be removed (bills_must_transfer).
+	// Fail-open: without billing (or when it fails) the member leaves and a warning is logged.
+	if cfg.BillingAddr != "" {
+		billingConn, err := grpcclient.Dial(ctx, cfg.BillingAddr, append(clientTLS(cfg.BillingInsecure, cfg),
+			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.BillingInsecure),
+			grpcclient.WithServiceToken(exch, cfg.BillingAudience))...)
+		if err != nil {
+			log.Fatal("billing client", zap.Error(err))
+		}
+		defer billingConn.Close()
+		svc.WithBilling(billingclient.New(billingConn), log)
+	} else {
+		log.Warn("WORKSPACE_BILLING_ADDR is not set: members who own shared bills may leave a workspace")
 	}
 
 	lis, err := net.Listen("tcp", cfg.Addr())
@@ -184,7 +203,12 @@ func serviceName(name string) string {
 
 // identityTLS is the TLS option of the identity dial, none while WORKSPACE_IDENTITY_INSECURE is true.
 func identityTLS(cfg appconfig.Workspace) []grpcclient.Option {
-	if cfg.IdentityInsecure {
+	return clientTLS(cfg.IdentityInsecure, cfg)
+}
+
+// clientTLS is the TLS option of a dial, none while the matching *_INSECURE variable is true.
+func clientTLS(insecure bool, cfg appconfig.Workspace) []grpcclient.Option {
+	if insecure {
 		return nil
 	}
 	return []grpcclient.Option{grpcclient.WithTLSFiles(cfg.ClientTLS())}

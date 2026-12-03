@@ -159,7 +159,9 @@ func (s *Store) GetWorkspace(ctx context.Context, workspaceID, userID string) (W
 	return w, notFound(err)
 }
 
-// CreateFamily creates a family workspace owned by the user, or ErrLimit when the user is in maxFamilies already.
+// CreateFamily creates a family workspace owned by the user, or ErrLimit when the user is in as many as the limit allows:
+// their own limit, else the one for everybody, else maxFamilies (the start-up setting). The limit is read in the same
+// transaction as the count, under the lock of the user.
 func (s *Store) CreateFamily(ctx context.Context, userID, name string, maxFamilies int) (Workspace, error) {
 	var out Workspace
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -172,7 +174,11 @@ func (s *Store) CreateFamily(ctx context.Context, userID, name string, maxFamili
 			WHERE m.user_id = $1 AND w.kind = 'family'`, userID).Scan(&n); err != nil {
 			return err
 		}
-		if n >= maxFamilies {
+		limit, err := effectiveFamilies(ctx, tx, userID, maxFamilies)
+		if err != nil {
+			return err
+		}
+		if n >= limit {
 			return ErrLimit
 		}
 		var id string
@@ -505,7 +511,11 @@ func (s *Store) AcceptInvite(ctx context.Context, tokenHash []byte, userID strin
 				WHERE m.user_id = $1 AND w.kind = 'family'`, userID).Scan(&families); err != nil {
 				return err
 			}
-			if families >= maxFamilies {
+			limit, err := effectiveFamilies(ctx, tx, userID, maxFamilies)
+			if err != nil {
+				return err
+			}
+			if families >= limit {
 				return ErrLimit
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1::uuid, $2, $3)`, wsID, userID, role); err != nil {
