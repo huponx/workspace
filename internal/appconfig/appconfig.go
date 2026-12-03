@@ -45,6 +45,15 @@ type Workspace struct {
 	CourierTokenFile string `env:"WORKSPACE_COURIER_TOKEN_FILE"`
 	CourierInsecure  bool   `env:"WORKSPACE_COURIER_INSECURE" envDefault:"true"`
 
+	// The billing service, asked whether a member who leaves still owns shared bills or templates (guard of
+	// RemoveMember/LeaveWorkspace, reason bills_must_transfer). Optional: empty BillingAddr switches the guard off; the
+	// guard fails open when billing cannot be reached. The call is made as this service (client WORKSPACE_CLIENT_ID,
+	// token exchange for the audience BillingAudience, role billing_member_reader), so WORKSPACE_TOKEN_URL, CLIENT_ID and
+	// CLIENT_SECRET are needed as for the identity dial.
+	BillingAddr     string `env:"WORKSPACE_BILLING_ADDR"`
+	BillingInsecure bool   `env:"WORKSPACE_BILLING_INSECURE" envDefault:"true"`
+	BillingAudience string `env:"WORKSPACE_BILLING_AUDIENCE" envDefault:"billing"`
+
 	// WebOrigin is the origin of the web app the invitation link points to ({origin}/join/<token>).
 	WebOrigin string `env:"WORKSPACE_WEB_ORIGIN,required"`
 	// InviteTTL is how long an invitation can be accepted.
@@ -91,6 +100,14 @@ func (c Workspace) Validate() error {
 	if c.IdentityAddr != "" {
 		if strings.TrimSpace(c.IdentityAudience) == "" || strings.TrimSpace(c.ClientID) == "" || strings.TrimSpace(c.ClientSecret) == "" {
 			return fmt.Errorf("WORKSPACE_IDENTITY_ADDR needs WORKSPACE_CLIENT_ID, WORKSPACE_CLIENT_SECRET and WORKSPACE_IDENTITY_AUDIENCE")
+		}
+		if u, err := url.Parse(c.TokenURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("WORKSPACE_TOKEN_URL must be an http(s) URL, got %q", c.TokenURL)
+		}
+	}
+	if c.BillingAddr != "" {
+		if strings.TrimSpace(c.BillingAudience) == "" || strings.TrimSpace(c.ClientID) == "" || strings.TrimSpace(c.ClientSecret) == "" {
+			return fmt.Errorf("WORKSPACE_BILLING_ADDR needs WORKSPACE_CLIENT_ID, WORKSPACE_CLIENT_SECRET and WORKSPACE_BILLING_AUDIENCE")
 		}
 		if u, err := url.Parse(c.TokenURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			return fmt.Errorf("WORKSPACE_TOKEN_URL must be an http(s) URL, got %q", c.TokenURL)

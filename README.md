@@ -38,7 +38,7 @@ or deleted account. If identity ever lets the e-mail of an account change, it mu
 ## Settings
 
 Environment variables, see `.env.example`: `WORKSPACE_ISSUER`, `WORKSPACE_JWKS_URL`, `WORKSPACE_AUTH_AUDIENCE`,
-`WORKSPACE_WEB_ORIGIN` (required), `WORKSPACE_IDENTITY_*` and `WORKSPACE_TOKEN_URL` / `WORKSPACE_CLIENT_*` (register the
+`WORKSPACE_WEB_ORIGIN` (required), `WORKSPACE_IDENTITY_*`, the optional `WORKSPACE_BILLING_ADDR` (+ `_INSECURE`, `_AUDIENCE`; guard that refuses `bills_must_transfer` when a member still owns shared bills or templates; fail-open) and `WORKSPACE_TOKEN_URL` / `WORKSPACE_CLIENT_*` (register the
 permissions with identity), `WORKSPACE_COURIER_TARGET` / `WORKSPACE_COURIER_TOKEN_FILE` / `WORKSPACE_COURIER_INSECURE`,
 `WORKSPACE_INVITE_TTL`, `WORKSPACE_MAX_FAMILIES`, `WORKSPACE_MAX_MEMBERS`, `WORKSPACE_INVITES_PER_DAY`, plus the shared
 `HOST`, `PORT`, `METRICS_ADDR`, `LOG_*`, `POSTGRES_*`.
@@ -158,3 +158,10 @@ make run      # the service and its periodic jobs
 
 The tests create their own users and delete everything they made. The CI workflows in `.github/` are inert until this
 folder is a repository of its own.
+
+## Limit of workspaces per user
+
+`WORKSPACE_MAX_FAMILIES` is only the start-up value. An administrator sets one limit for everybody (`workspace_limits`) and
+one per user (`workspace_user_limits`) in the admin app (page Money); the limit in effect is the user's own, else the one for
+everybody, else the start-up value (`gocommon/limits`). It is read in the same transaction as the count (creating a workspace
+and accepting an invitation); a lower limit never removes a workspace a user is in. Permissions: `workspace:limits:read`/`write`.

@@ -9,15 +9,18 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/mail"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/authn"
+	"github.com/huponx/gocommon/billingclient"
 	"github.com/huponx/gocommon/grpcserver"
 	workspacev1 "github.com/huponx/protogen/go/workspace/v1"
 	"github.com/huponx/workspace/internal/store"
+	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -31,6 +34,8 @@ const (
 	ReasonMaxWorkspaces     = "max_workspaces_reached"
 	ReasonMaxMembers        = "max_members_reached"
 	ReasonOwnerMustTransfer = "owner_must_transfer"
+	// ReasonBillsMustTransfer: the member still owns shared bills or shared recurring templates (params: count).
+	ReasonBillsMustTransfer = "bills_must_transfer"
 	ReasonAlreadyMember     = "already_member"
 	ReasonAlreadyInvited    = "already_invited"
 	ReasonInviteUnavailable = "invite_unavailable"
@@ -57,6 +62,12 @@ type Store interface {
 	RevokeInvite(ctx context.Context, workspaceID, inviteID string) error
 	ReplaceToken(ctx context.Context, workspaceID, inviteID string, tokenHash []byte, expiresAt time.Time) (store.Invite, error)
 	AcceptInvite(ctx context.Context, tokenHash []byte, userID string, maxFamilies, maxMembers int) (store.Workspace, error)
+	EffectiveFamilies(ctx context.Context, userID string, def int) (int, error)
+	GlobalFamilies(ctx context.Context) (int, error)
+	SetGlobalFamilies(ctx context.Context, n int, by string) error
+	GetUserLimit(ctx context.Context, userID string) (store.UserLimit, error)
+	SetUserLimit(ctx context.Context, userID string, n int, by string) error
+	ListUserLimits(ctx context.Context, after string, size int) ([]store.UserLimit, error)
 }
 
 // InviteMail is what an invitation e-mail needs.
@@ -92,6 +103,40 @@ type Service struct {
 	cfg    Config
 	mailer Mailer
 	now    func() time.Time
+	// billing is optional: the guard that keeps a member who still owns shared bills from leaving (nil: no guard).
+	billing billingclient.Counter
+	log     *zap.Logger
+}
+
+// WithBilling turns on the guard of RemoveMember and LeaveWorkspace: a member who still owns shared bills or shared
+// templates must hand them over first (reason bills_must_transfer). The guard fails open: when billing cannot be
+// asked, the member leaves (billing hands the bills to the workspace owner afterwards) and a warning is logged.
+// counter nil switches the guard off; log may be nil.
+func (s *Service) WithBilling(counter billingclient.Counter, log *zap.Logger) *Service {
+	s.billing = counter
+	if log == nil {
+		log = zap.NewNop()
+	}
+	s.log = log
+	return s
+}
+
+// guardBills refuses with bills_must_transfer while the member owns shared bills or templates in the workspace.
+// Personal bills never block. Not configured or failing billing lets the member go.
+func (s *Service) guardBills(ctx context.Context, workspaceID, userID string) error {
+	if s.billing == nil {
+		return nil
+	}
+	owned, err := s.billing.CountOwnedBills(ctx, workspaceID, userID)
+	if err != nil {
+		s.log.Warn("billing guard skipped: CountOwnedBills failed", zap.String("workspace_id", workspaceID), zap.String("user_id", userID), zap.Error(err))
+		return nil
+	}
+	if n := owned.Total(); n > 0 {
+		return apperror.FailedPrecondition("hand over the shared bills and templates of this member first").
+			WithReason(ReasonBillsMustTransfer, "count", strconv.FormatInt(n, 10))
+	}
+	return nil
 }
 
 // New builds the service. mailer may be nil.
@@ -276,6 +321,9 @@ func (s *Service) RemoveMember(ctx context.Context, req *workspacev1.RemoveMembe
 	if role == store.RoleAdmin && targetRole != store.RoleMember {
 		return nil, apperror.PermissionDenied("an admin removes members only")
 	}
+	if err := s.guardBills(ctx, req.GetWorkspaceId(), req.GetUserId()); err != nil {
+		return nil, err
+	}
 	if _, err := s.st.RemoveMember(ctx, req.GetWorkspaceId(), req.GetUserId()); err != nil {
 		return nil, mapNotFound(err)
 	}
@@ -298,6 +346,9 @@ func (s *Service) LeaveWorkspace(ctx context.Context, req *workspacev1.LeaveWork
 		if len(members) > 1 {
 			return nil, apperror.FailedPrecondition("transfer the ownership before leaving").WithReason(ReasonOwnerMustTransfer)
 		}
+	}
+	if err := s.guardBills(ctx, req.GetWorkspaceId(), user); err != nil {
+		return nil, err
 	}
 	if _, err := s.st.RemoveMember(ctx, req.GetWorkspaceId(), user); err != nil {
 		return nil, mapNotFound(err)
