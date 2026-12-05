@@ -38,7 +38,7 @@ or deleted account. If identity ever lets the e-mail of an account change, it mu
 ## Settings
 
 Environment variables, see `.env.example`: `WORKSPACE_ISSUER`, `WORKSPACE_JWKS_URL`, `WORKSPACE_AUTH_AUDIENCE`,
-`WORKSPACE_WEB_ORIGIN` (required), `WORKSPACE_IDENTITY_*`, the optional `WORKSPACE_BILLING_ADDR` (+ `_INSECURE`, `_AUDIENCE`; guard that refuses `bills_must_transfer` when a member still owns shared bills or templates; fail-open) and `WORKSPACE_TOKEN_URL` / `WORKSPACE_CLIENT_*` (register the
+`WORKSPACE_WEB_ORIGIN` (required), `WORKSPACE_IDENTITY_*`, the optional `WORKSPACE_BILLING_ADDR` (+ `_INSECURE`, `_AUDIENCE`; guard that refuses `bills_must_transfer` when a member still owns shared bills or templates; fail-open) the optional `WORKSPACE_FINANCE_ADDR` and `WORKSPACE_INTEGRATION_ADDR` (+ `_INSECURE`, `_AUDIENCE`; with the billing address they enable `ResetWorkspace`, which clears the Finance, Billing and Integration data of a personal workspace, owner only, `confirm: "RESET"`; refused until all three are set) and `WORKSPACE_TOKEN_URL` / `WORKSPACE_CLIENT_*` (register the
 permissions with identity), `WORKSPACE_COURIER_TARGET` / `WORKSPACE_COURIER_TOKEN_FILE` / `WORKSPACE_COURIER_INSECURE`,
 `WORKSPACE_INVITE_TTL`, `WORKSPACE_MAX_FAMILIES`, `WORKSPACE_MAX_MEMBERS`, `WORKSPACE_INVITES_PER_DAY`, plus the shared
 `HOST`, `PORT`, `METRICS_ADDR`, `LOG_*`, `POSTGRES_*`.
