@@ -83,6 +83,12 @@ type Workspace struct {
 	// job deletes it; InvitePurgeEvery is how often that job runs.
 	InviteRetention  time.Duration `env:"WORKSPACE_INVITE_RETENTION" envDefault:"720h"`
 	InvitePurgeEvery time.Duration `env:"WORKSPACE_INVITE_PURGE_EVERY" envDefault:"6h"`
+
+	// IdentityCacheTTL is how long the e-mail and the name of a user read from identity are cached.
+	IdentityCacheTTL time.Duration `env:"WORKSPACE_IDENTITY_CACHE_TTL" envDefault:"30s"`
+	// UserPurgeEvery is how often the job that removes what the service keeps of deleted accounts runs (needs
+	// WORKSPACE_IDENTITY_ADDR and the role identity_user_purger; "workspace" must be in IDENTITY_PURGE_SERVICES of identity).
+	UserPurgeEvery time.Duration `env:"WORKSPACE_USER_PURGE_EVERY" envDefault:"10m"`
 }
 
 // Addr is the gRPC listen address.
@@ -157,6 +163,9 @@ func (c Workspace) Validate() error {
 	}
 	if c.InvitePurgeEvery < time.Minute {
 		return fmt.Errorf("WORKSPACE_INVITE_PURGE_EVERY must be at least 1m, got %s", c.InvitePurgeEvery)
+	}
+	if c.UserPurgeEvery < time.Minute {
+		return fmt.Errorf("WORKSPACE_USER_PURGE_EVERY must be at least 1m, got %s", c.UserPurgeEvery)
 	}
 	return nil
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/huponx/gocommon/billingclient"
 	"github.com/huponx/gocommon/financeclient"
 	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/integrationclient"
 	workspacev1 "github.com/huponx/protogen/go/workspace/v1"
 	"github.com/huponx/workspace/internal/store"
@@ -52,7 +53,6 @@ type Store interface {
 	GetWorkspace(ctx context.Context, workspaceID, userID string) (store.Workspace, error)
 	CreateFamily(ctx context.Context, userID, name string, maxFamilies int) (store.Workspace, error)
 	Rename(ctx context.Context, workspaceID, name string) error
-	DeleteFamily(ctx context.Context, workspaceID string) error
 	Role(ctx context.Context, workspaceID, userID string) (role, kind string, err error)
 	ListMembers(ctx context.Context, workspaceID string) ([]store.Member, error)
 	SetRole(ctx context.Context, workspaceID, userID, role string) error
@@ -63,13 +63,19 @@ type Store interface {
 	GetInvite(ctx context.Context, workspaceID, inviteID string) (store.Invite, error)
 	RevokeInvite(ctx context.Context, workspaceID, inviteID string) error
 	ReplaceToken(ctx context.Context, workspaceID, inviteID string, tokenHash []byte, expiresAt time.Time) (store.Invite, error)
-	AcceptInvite(ctx context.Context, tokenHash []byte, userID string, maxFamilies, maxMembers int) (store.Workspace, error)
+	AcceptInvite(ctx context.Context, tokenHash []byte, userID string, acct store.Account, maxFamilies, maxMembers int) (store.Workspace, error)
+	DeleteWorkspace(ctx context.Context, workspaceID string) error
+	Memberships(ctx context.Context, userID string) ([]store.Membership, error)
+	ForgetUser(ctx context.Context, userID string) error
 	EffectiveFamilies(ctx context.Context, userID string, def int) (int, error)
 	GlobalFamilies(ctx context.Context) (int, error)
 	SetGlobalFamilies(ctx context.Context, n int, by string) error
 	GetUserLimit(ctx context.Context, userID string) (store.UserLimit, error)
 	SetUserLimit(ctx context.Context, userID string, n int, by string) error
 	ListUserLimits(ctx context.Context, after string, size int) ([]store.UserLimit, error)
+	Info(ctx context.Context, workspaceID string) (store.Info, error)
+	MemberRoles(ctx context.Context, workspaceID string) ([]store.DirectoryMember, error)
+	Directory(ctx context.Context, ids []string) ([]store.DirectoryEntry, error)
 }
 
 // InviteMail is what an invitation e-mail needs.
@@ -112,7 +118,13 @@ type Service struct {
 	billingData billingclient.Resetter
 	integration integrationclient.Resetter
 	log         *zap.Logger
+	// identity gives the e-mail and the name of the users (members, limits) and tells whether an account is live.
+	identity identityclient.Directory
 }
+
+// WithIdentity gives the service the identity directory: without it members are listed without e-mail and name, a
+// limit cannot be set and invitations cannot be accepted.
+func (s *Service) WithIdentity(d identityclient.Directory) *Service { s.identity = d; return s }
 
 // ResetConfirmation is what the caller of ResetWorkspace must type.
 const ResetConfirmation = "RESET"
@@ -251,10 +263,41 @@ func (s *Service) DeleteWorkspace(ctx context.Context, req *workspacev1.DeleteWo
 	if role != store.RoleOwner {
 		return nil, apperror.PermissionDenied("only the owner deletes the workspace")
 	}
-	if err := s.st.DeleteFamily(ctx, req.GetWorkspaceId()); err != nil {
-		return nil, mapNotFound(err)
+	if err := s.deleteWorkspace(ctx, req.GetWorkspaceId()); err != nil {
+		return nil, err
 	}
 	return &workspacev1.DeleteWorkspaceResponse{}, nil
+}
+
+// deleteWorkspace deletes a workspace of any kind. There is no cascade across services any more: the data the other
+// services keep for it is deleted first (integration, billing, finance: the order of ResetWorkspace), then the row of
+// the workspace. A step that fails ends the call with its error and leaves the workspace in place; every step is
+// idempotent, so the caller repeats the call. Refused when one of the services is not configured, so that it never
+// deletes only a part.
+func (s *Service) deleteWorkspace(ctx context.Context, id string) error {
+	if s.integration == nil || s.billingData == nil || s.finance == nil {
+		return apperror.FailedPrecondition("deleting a workspace is not available: finance, billing and integration are not all configured")
+	}
+	steps := []struct {
+		name string
+		do   func(context.Context, string) error
+	}{
+		{"integration", s.integration.DeleteWorkspaceData},
+		{"billing", s.billingData.DeleteWorkspaceData},
+		{"finance", s.finance.DeleteWorkspaceData},
+	}
+	for _, st := range steps {
+		if err := st.do(ctx, id); err != nil {
+			if s.log != nil {
+				s.log.Error("delete workspace: step failed", zap.String("workspace_id", id), zap.String("step", st.name), zap.Error(err))
+			}
+			return err
+		}
+	}
+	if err := s.st.DeleteWorkspace(ctx, id); err != nil {
+		return mapNotFound(err)
+	}
+	return nil
 }
 
 // ResetWorkspace clears the data of the personal workspace of the caller and keeps the workspace and its membership.
@@ -304,9 +347,9 @@ func (s *Service) ListMembers(ctx context.Context, req *workspacev1.ListMembersR
 	if _, _, _, err := s.caller(ctx, req.GetWorkspaceId()); err != nil {
 		return nil, err
 	}
-	list, err := s.st.ListMembers(ctx, req.GetWorkspaceId())
+	list, err := s.members(ctx, req.GetWorkspaceId())
 	if err != nil {
-		return nil, internal(err)
+		return nil, err
 	}
 	out := &workspacev1.ListMembersResponse{}
 	for _, m := range list {
@@ -406,6 +449,14 @@ func (s *Service) LeaveWorkspace(ctx context.Context, req *workspacev1.LeaveWork
 		if len(members) > 1 {
 			return nil, apperror.FailedPrecondition("transfer the ownership before leaving").WithReason(ReasonOwnerMustTransfer)
 		}
+		// the last member leaves: the workspace goes, with the data the other services keep in it
+		if err := s.guardBills(ctx, req.GetWorkspaceId(), user); err != nil {
+			return nil, err
+		}
+		if err := s.deleteWorkspace(ctx, req.GetWorkspaceId()); err != nil {
+			return nil, err
+		}
+		return &workspacev1.LeaveWorkspaceResponse{}, nil
 	}
 	if err := s.guardBills(ctx, req.GetWorkspaceId(), user); err != nil {
 		return nil, err
@@ -439,6 +490,17 @@ func (s *Service) CreateInvite(ctx context.Context, req *workspacev1.CreateInvit
 	email, err := cleanEmail(req.GetEmail())
 	if err != nil {
 		return nil, err
+	}
+	if email != "" {
+		list, err := s.members(ctx, req.GetWorkspaceId())
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range list {
+			if strings.EqualFold(m.Email, email) {
+				return nil, mapInviteErr(store.ErrAlreadyMember)
+			}
+		}
 	}
 	token, hash, err := newToken()
 	if err != nil {
@@ -526,8 +588,18 @@ func (s *Service) AcceptInvite(ctx context.Context, req *workspacev1.AcceptInvit
 	if token == "" || len(token) > 200 {
 		return nil, errInviteUnavailable()
 	}
+	if s.identity == nil {
+		return nil, apperror.FailedPrecondition("invitations cannot be accepted: the identity service is not configured")
+	}
+	u, found, err := identityclient.One(ctx, s.identity, user)
+	if err != nil {
+		return nil, err
+	}
+	if !found || !u.Live() {
+		return nil, errInviteUnavailable()
+	}
 	sum := sha256.Sum256([]byte(token))
-	w, err := s.st.AcceptInvite(ctx, sum[:], user, s.cfg.MaxFamilies, s.cfg.MaxMembers)
+	w, err := s.st.AcceptInvite(ctx, sum[:], user, store.Account{Email: strings.ToLower(u.Email), Verified: u.EmailVerified}, s.cfg.MaxFamilies, s.cfg.MaxMembers)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrInviteUnavailable):
@@ -565,7 +637,7 @@ func (s *Service) sendMail(ctx context.Context, inv store.Invite, workspaceID, i
 	if w, err := s.st.GetWorkspace(ctx, workspaceID, inviterID); err == nil {
 		wsName = w.Name
 	}
-	if members, err := s.st.ListMembers(ctx, workspaceID); err == nil {
+	if members, err := s.members(ctx, workspaceID); err == nil {
 		for _, m := range members {
 			if m.UserID == inviterID {
 				inviter = m.Name
@@ -706,4 +778,30 @@ func inviteMsg(i store.Invite, now time.Time) *workspacev1.Invite {
 		Id: i.ID, Role: roleEnum(i.Role), Email: i.Email, Status: inviteStatus(i, now), CreatedBy: i.CreatedBy,
 		CreatedAt: timestamppb.New(i.CreatedAt), ExpiresAt: timestamppb.New(i.ExpiresAt), AcceptedBy: i.UsedBy,
 	}
+}
+
+// members lists the members of a workspace with the e-mail and the name from identity (one batch call). A user identity
+// does not know, or that was deleted, is listed with an empty e-mail and name.
+func (s *Service) members(ctx context.Context, workspaceID string) ([]store.Member, error) {
+	list, err := s.st.ListMembers(ctx, workspaceID)
+	if err != nil {
+		return nil, internal(err)
+	}
+	if s.identity == nil || len(list) == 0 {
+		return list, nil
+	}
+	ids := make([]string, len(list))
+	for i, m := range list {
+		ids[i] = m.UserID
+	}
+	users, err := s.identity.Users(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i, m := range list {
+		if u, ok := users[m.UserID]; ok && !u.Deleted {
+			list[i].Email, list[i].Name = u.Email, u.Name
+		}
+	}
+	return list, nil
 }

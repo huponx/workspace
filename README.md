@@ -29,18 +29,50 @@ once both get the same workspace (`TestPersonalWorkspaceIsCreatedOnceUnderConcur
   pending, so nothing is told about who was invited. `Resend` gives it a new link (the old one stops working).
 - **Without an e-mail** any signed-in user who has the link can accept it. Revoke covers a forwarded link.
 
-The e-mail must be **verified**: `identity_users.email_verified_at` (migration V55) is set when the owner uses a link sent to the
+The e-mail must be **verified**: identity's `email_verified` (the `email_verified_at` column, migration V55) is set when the owner uses a link sent to the
 address (the welcome link or a password reset) to set the password, and for accounts that chose their own password before V55.
 An account made by an administrator or set up with a password someone else chose stays unverified until then, and cannot accept
-an invitation bound to its e-mail. The service reads the column (read only) to compare, to show members and to refuse a disabled
-or deleted account. If identity ever lets the e-mail of an account change, it must clear the column.
+an invitation bound to its e-mail. The service reads the flag over gRPC (`GetUsers` of identity) to compare, to show members and to
+refuse a disabled or deleted account. If identity ever lets the e-mail of an account change, it must clear the flag.
+
+## Data ownership
+
+The service owns the `workspace_*` tables (`workspace_workspaces`, `workspace_members`, `workspace_invites`, `workspace_limits`,
+`workspace_user_limits`) and touches **no table of another service**; the database may be split per service. Everything it needs from
+elsewhere is an RPC:
+
+- **identity** (`GetUsers`, batch, cached `WORKSPACE_IDENTITY_CACHE_TTL`, default 30s): e-mail and name of members and limits, whether an
+  account is live and verified (invitations), existence of a user before a limit is set. A user identity does not know, or that was
+  deleted, is listed with an empty e-mail and name.
+- **finance, billing, integration** (`ResetWorkspaceData` with `remove = true`): there is no foreign key from their tables to
+  `workspace_workspaces` any more, so **deleting a workspace** (`DeleteWorkspace`, or the last member leaving) first asks
+  integration, billing and finance (in that order) to delete their data of it, then deletes the row. A failing step ends the call and
+  leaves the workspace in place; repeat it. It is refused while one of the three is not configured.
+- **Directory for other services**: `GetWorkspaceInfo`, `ListWorkspaceMembers`, `IsWorkspaceMember`, `BatchGetWorkspaces`
+  (permission `workspace:directory:read`, role `workspace_directory_reader`) give finance and billing the name, kind and members of a
+  workspace without SQL on these tables.
+
+### Deleting a user
+
+identity deletes an account softly. The `purge-deleted-users` job (every `WORKSPACE_USER_PURGE_EVERY`, default 10m) lists the deleted
+accounts this service has not marked (`ListDeletedUsers`, service name `workspace`), removes their data and calls `MarkUserPurged`:
+
+- workspaces the user **owns** (family or personal) are deleted with the fan-out above (ownership cannot be handed over by a user who is gone);
+- memberships elsewhere and `workspace_user_limits` rows are deleted; pending invitations the user created are revoked;
+- `workspace_invites.used_by`, `workspace_user_limits.set_by`, `workspace_limits.updated_by` are set to NULL;
+- `workspace_workspaces.created_by` and `workspace_invites.created_by` (NOT NULL) stay as opaque ids.
+
+`workspace` must be in `IDENTITY_PURGE_SERVICES` of identity for the row of the user to be deleted after the grace period.
+
+Roles of the service client `workspace-dev`: `user_directory` (identity `GetUsers`), `identity_user_purger`, and the `*_workspace_resetter`
+roles (also used for the delete). Exchange policies `workspace-dev -> identity|finance|billing|integration` are needed.
 
 ## Settings
 
 Environment variables, see `.env.example`: `WORKSPACE_ISSUER`, `WORKSPACE_JWKS_URL`, `WORKSPACE_AUTH_AUDIENCE`,
 `WORKSPACE_WEB_ORIGIN` (required), `WORKSPACE_IDENTITY_*`, the optional `WORKSPACE_BILLING_ADDR` (+ `_INSECURE`, `_AUDIENCE`; guard that refuses `bills_must_transfer` when a member still owns shared bills or templates; fail-open) the optional `WORKSPACE_FINANCE_ADDR` and `WORKSPACE_INTEGRATION_ADDR` (+ `_INSECURE`, `_AUDIENCE`; with the billing address they enable `ResetWorkspace`, which clears the Finance, Billing and Integration data of a personal workspace, owner only, `confirm: "RESET"`; refused until all three are set) and `WORKSPACE_TOKEN_URL` / `WORKSPACE_CLIENT_*` (register the
 permissions with identity), `WORKSPACE_COURIER_TARGET` / `WORKSPACE_COURIER_TOKEN_FILE` / `WORKSPACE_COURIER_INSECURE`,
-`WORKSPACE_INVITE_TTL`, `WORKSPACE_MAX_FAMILIES`, `WORKSPACE_MAX_MEMBERS`, `WORKSPACE_INVITES_PER_DAY`, plus the shared
+`WORKSPACE_IDENTITY_CACHE_TTL`, `WORKSPACE_USER_PURGE_EVERY`, `WORKSPACE_INVITE_TTL`, `WORKSPACE_MAX_FAMILIES`, `WORKSPACE_MAX_MEMBERS`, `WORKSPACE_INVITES_PER_DAY`, plus the shared
 `HOST`, `PORT`, `METRICS_ADDR`, `LOG_*`, `POSTGRES_*`.
 
 ## Adopting it from another app
@@ -56,7 +88,7 @@ permissions with identity), `WORKSPACE_COURIER_TARGET` / `WORKSPACE_COURIER_TOKE
 ## Worker
 
 The periodic jobs the API leaves to the background run **inside the workspace service** (`cmd/workspace`; there is no separate
-worker to deploy). Today there is one job, **purge-invites**: an invitation that is over (used, revoked or expired) is deleted
+worker to deploy). There are two jobs. **purge-deleted-users** is described under "Deleting a user". **purge-invites**: an invitation that is over (used, revoked or expired) is deleted
 `WORKSPACE_INVITE_RETENTION` (default 30 days, at least 24h) after it ended, every `WORKSPACE_INVITE_PURGE_EVERY` (default 6h),
 in batches; a pending invitation is never deleted. The jobs are idempotent, so several replicas are safe.
 
