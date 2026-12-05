@@ -1,6 +1,6 @@
 // Package store is the PostgreSQL access of the workspace service. The schema lives in the db-migration repository
-// (workspace_* tables). The service reads two columns of identity_users (email, name) to show members and to bind an
-// invitation to an e-mail; it never writes there.
+// (workspace_* tables). The store touches only tables of this service: the e-mail and the name of a user come from
+// identity through its RPC (gocommon/identityclient), joined by the service.
 package store
 
 import (
@@ -47,7 +47,7 @@ type Workspace struct {
 	CreatedAt   time.Time
 }
 
-// Member is a row of workspace_members with the e-mail and name of the user.
+// Member is a row of workspace_members. Email and Name are not stored here: the service fills them from identity.
 type Member struct {
 	UserID   string
 	Email    string
@@ -208,18 +208,6 @@ func (s *Store) Rename(ctx context.Context, workspaceID, name string) error {
 	return nil
 }
 
-// DeleteFamily deletes a family and, by cascade, everything the apps keep in it.
-func (s *Store) DeleteFamily(ctx context.Context, workspaceID string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM workspace_workspaces WHERE id::text = $1 AND kind = 'family'`, workspaceID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 // Role returns the role and the kind of the user in a workspace, ErrNotFound when the user is not a member.
 func (s *Store) Role(ctx context.Context, workspaceID, userID string) (role, kind string, err error) {
 	err = s.pool.QueryRow(ctx, `SELECT m.role, w.kind FROM workspace_members m JOIN workspace_workspaces w ON w.id = m.workspace_id
@@ -229,8 +217,8 @@ func (s *Store) Role(ctx context.Context, workspaceID, userID string) (role, kin
 
 // ListMembers lists the members, the owner first.
 func (s *Store) ListMembers(ctx context.Context, workspaceID string) ([]Member, error) {
-	rows, err := s.pool.Query(ctx, `SELECT m.user_id::text, u.email, u.name, m.role, m.joined_at FROM workspace_members m
-		JOIN identity_users u ON u.id = m.user_id WHERE m.workspace_id::text = $1
+	rows, err := s.pool.Query(ctx, `SELECT m.user_id::text, m.role, m.joined_at FROM workspace_members m
+		WHERE m.workspace_id::text = $1
 		ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.joined_at, m.user_id`, workspaceID)
 	if err != nil {
 		return nil, err
@@ -239,7 +227,7 @@ func (s *Store) ListMembers(ctx context.Context, workspaceID string) ([]Member, 
 	var out []Member
 	for rows.Next() {
 		var m Member
-		if err := rows.Scan(&m.UserID, &m.Email, &m.Name, &m.Role, &m.JoinedAt); err != nil {
+		if err := rows.Scan(&m.UserID, &m.Role, &m.JoinedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -300,11 +288,10 @@ func (s *Store) RemoveMember(ctx context.Context, workspaceID, userID string) (d
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM workspace_members WHERE workspace_id::text = $1`, workspaceID).Scan(&n); err != nil {
 			return err
 		}
-		if n == 0 {
-			deleted = true
-			_, err = tx.Exec(ctx, `DELETE FROM workspace_workspaces WHERE id::text = $1 AND kind = 'family'`, workspaceID)
-		}
-		return err
+		// deleted: nobody is left. The workspace row stays: the service deletes it after the data other services keep
+		// in it (there is no cascade across services).
+		deleted = n == 0
+		return nil
 	})
 	return deleted, err
 }
@@ -355,13 +342,6 @@ func (s *Store) CreateInvite(ctx context.Context, n NewInvite) (Invite, error) {
 		}
 		if n.Email != "" {
 			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_members m JOIN identity_users u ON u.id = m.user_id
-				WHERE m.workspace_id::text = $1 AND lower(u.email) = $2)`, n.WorkspaceID, n.Email).Scan(&exists); err != nil {
-				return err
-			}
-			if exists {
-				return ErrAlreadyMember
-			}
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_invites WHERE workspace_id::text = $1 AND email = $2
 				AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now())`, n.WorkspaceID, n.Email).Scan(&exists); err != nil {
 				return err
@@ -447,10 +427,18 @@ func (s *Store) ReplaceToken(ctx context.Context, workspaceID, inviteID string, 
 	return i, notFound(err)
 }
 
+// Account is what AcceptInvite needs to know of the user from identity: the e-mail (lower case) and whether the owner
+// proved they read the mailbox.
+type Account struct {
+	Email    string
+	Verified bool
+}
+
 // AcceptInvite adds the user to the workspace of the invitation. An invitation with an e-mail is accepted only by the
-// account that has that e-mail and has verified it (identity_users.email_verified_at). Every other failure is ErrInviteUnavailable, the same for an unknown token. A user who
+// account that has that e-mail and has verified it (acct, read from identity by the caller, who also checked that the
+// account is live). Every other failure is ErrInviteUnavailable, the same for an unknown token. A user who
 // is a member already gets the workspace back and the invitation stays pending.
-func (s *Store) AcceptInvite(ctx context.Context, tokenHash []byte, userID string, maxFamilies, maxMembers int) (Workspace, error) {
+func (s *Store) AcceptInvite(ctx context.Context, tokenHash []byte, userID string, acct Account, maxFamilies, maxMembers int) (Workspace, error) {
 	var out Workspace
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		// The same user accepting the same link again (a double click, a retry, a page loaded twice) gets the workspace they
@@ -480,16 +468,8 @@ func (s *Store) AcceptInvite(ctx context.Context, tokenHash []byte, userID strin
 			}
 			return err
 		}
-		var userEmail string
-		var disabled, deleted, verified bool
-		if err := tx.QueryRow(ctx, `SELECT lower(email), disabled, deleted_at IS NOT NULL, email_verified_at IS NOT NULL FROM identity_users WHERE id = $1`, userID).Scan(&userEmail, &disabled, &deleted, &verified); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrInviteUnavailable
-			}
-			return err
-		}
 		// an invitation bound to an e-mail needs the account that has it AND has proved it reads the mailbox
-		if disabled || deleted || (email != nil && (*email != userEmail || !verified)) {
+		if email != nil && (*email != acct.Email || !acct.Verified) {
 			return ErrInviteUnavailable
 		}
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM workspace_workspaces WHERE id::text = $1 FOR UPDATE`, wsID); err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/huponx/gocommon/financeclient"
 	"github.com/huponx/gocommon/grpcclient"
 	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/integrationclient"
 	"github.com/huponx/gocommon/jwtx"
 	"github.com/huponx/gocommon/logging"
@@ -145,6 +146,7 @@ func main() {
 			log.Warn("AUDIT_ADDR is not set: the actions of the workspace API are not recorded in the audit log")
 		}
 	}
+	var purger identityclient.Purger
 	if cfg.IdentityAddr != "" {
 		// the permissions of this service: identity, called as the service itself
 		regConn, err := grpcclient.Dial(ctx, cfg.IdentityAddr, append(identityTLS(cfg),
@@ -155,6 +157,10 @@ func main() {
 		}
 		defer regConn.Close()
 		registrar = identityv1.NewIdentityServiceClient(regConn)
+		// the users behind the members and the limits (role user_directory) and the purge of deleted accounts
+		// (role identity_user_purger), through the same connection
+		svc.WithIdentity(identityclient.New(regConn, cfg.IdentityCacheTTL))
+		purger = identityclient.NewPurgeClient(regConn)
 	}
 	// Optional guard: a member who still owns shared bills or templates cannot leave or be removed (bills_must_transfer).
 	// Fail-open: without billing (or when it fails) the member leaves and a warning is logged.
@@ -225,6 +231,13 @@ func main() {
 	// The periodic jobs run inside the API (no separate worker): they are idempotent, so every replica may run them.
 	list := []jobs.Job{
 		{Name: "purge-invites", Every: cfg.InvitePurgeEvery, Run: func(ctx context.Context) (int64, error) { return st.PurgeInvites(ctx, cfg.InviteRetention) }},
+	}
+	if purger != nil {
+		list = append(list, jobs.Job{Name: "purge-deleted-users", Every: cfg.UserPurgeEvery, Run: func(ctx context.Context) (int64, error) {
+			return svc.PurgeDeletedUsers(ctx, purger, 100, 10)
+		}})
+	} else {
+		log.Warn("WORKSPACE_IDENTITY_ADDR is not set: the e-mail and the name of members are not shown, and the data of deleted accounts is not purged")
 	}
 	loops := make(chan struct{})
 	go func() { jobs.Run(ctx, log, list...); close(loops) }()
