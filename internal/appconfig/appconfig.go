@@ -19,6 +19,8 @@ type Workspace struct {
 	config.Metrics
 	// GRPCTLS: the certificate workspace serves gRPC with and the CA it trusts when it dials identity or courier securely.
 	config.GRPCTLS
+	// Audit: where the events of this API are recorded (AUDIT_ADDR; empty switches auditing off).
+	config.Audit
 
 	Host            string        `env:"HOST" envDefault:"0.0.0.0"`
 	Port            int           `env:"PORT" envDefault:"9090"`
@@ -53,6 +55,18 @@ type Workspace struct {
 	BillingAddr     string `env:"WORKSPACE_BILLING_ADDR"`
 	BillingInsecure bool   `env:"WORKSPACE_BILLING_INSECURE" envDefault:"true"`
 	BillingAudience string `env:"WORKSPACE_BILLING_AUDIENCE" envDefault:"billing"`
+
+	// The services that clear their data when a personal workspace is reset (ResetWorkspace): finance, billing (the
+	// BillingAddr above) and integration. Optional, but a reset is refused while one of the three is not set, so that it
+	// never clears only a part. Called as this service (token exchange for the audience, roles
+	// finance_workspace_resetter, billing_workspace_resetter and integration_workspace_resetter).
+	FinanceAddr     string `env:"WORKSPACE_FINANCE_ADDR"`
+	FinanceInsecure bool   `env:"WORKSPACE_FINANCE_INSECURE" envDefault:"true"`
+	FinanceAudience string `env:"WORKSPACE_FINANCE_AUDIENCE" envDefault:"finance"`
+
+	IntegrationAddr     string `env:"WORKSPACE_INTEGRATION_ADDR"`
+	IntegrationInsecure bool   `env:"WORKSPACE_INTEGRATION_INSECURE" envDefault:"true"`
+	IntegrationAudience string `env:"WORKSPACE_INTEGRATION_AUDIENCE" envDefault:"integration"`
 
 	// WebOrigin is the origin of the web app the invitation link points to ({origin}/join/<token>).
 	WebOrigin string `env:"WORKSPACE_WEB_ORIGIN,required"`
@@ -108,6 +122,19 @@ func (c Workspace) Validate() error {
 	if c.BillingAddr != "" {
 		if strings.TrimSpace(c.BillingAudience) == "" || strings.TrimSpace(c.ClientID) == "" || strings.TrimSpace(c.ClientSecret) == "" {
 			return fmt.Errorf("WORKSPACE_BILLING_ADDR needs WORKSPACE_CLIENT_ID, WORKSPACE_CLIENT_SECRET and WORKSPACE_BILLING_AUDIENCE")
+		}
+		if u, err := url.Parse(c.TokenURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("WORKSPACE_TOKEN_URL must be an http(s) URL, got %q", c.TokenURL)
+		}
+	}
+	for _, d := range []struct{ name, addr, audience string }{
+		{"FINANCE", c.FinanceAddr, c.FinanceAudience}, {"INTEGRATION", c.IntegrationAddr, c.IntegrationAudience},
+	} {
+		if d.addr == "" {
+			continue
+		}
+		if strings.TrimSpace(d.audience) == "" || strings.TrimSpace(c.ClientID) == "" || strings.TrimSpace(c.ClientSecret) == "" {
+			return fmt.Errorf("WORKSPACE_%s_ADDR needs WORKSPACE_CLIENT_ID, WORKSPACE_CLIENT_SECRET and WORKSPACE_%s_AUDIENCE", d.name, d.name)
 		}
 		if u, err := url.Parse(c.TokenURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			return fmt.Errorf("WORKSPACE_TOKEN_URL must be an http(s) URL, got %q", c.TokenURL)

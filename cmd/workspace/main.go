@@ -9,10 +9,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/huponx/gocommon/auditclient"
 	"github.com/huponx/gocommon/billingclient"
 	"github.com/huponx/gocommon/config"
+	"github.com/huponx/gocommon/financeclient"
 	"github.com/huponx/gocommon/grpcclient"
 	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/integrationclient"
 	"github.com/huponx/gocommon/jwtx"
 	"github.com/huponx/gocommon/logging"
 	gometrics "github.com/huponx/gocommon/metrics"
@@ -23,6 +26,7 @@ import (
 	identityv1 "github.com/huponx/protogen/go/identity/v1"
 	workspacev1 "github.com/huponx/protogen/go/workspace/v1"
 	"github.com/huponx/workspace/internal/appconfig"
+	"github.com/huponx/workspace/internal/audit"
 	"github.com/huponx/workspace/internal/jobs"
 	"github.com/huponx/workspace/internal/mailer"
 	"github.com/huponx/workspace/internal/service"
@@ -69,7 +73,11 @@ func main() {
 		log.Fatal("jwt verifier", zap.Error(err))
 	}
 
+	// Audit: the interceptor sees every call after authentication and before the check of permissions, so a refused
+	// call is recorded too. The emitter is connected below, once the token client exists.
+	auditSwitch := &auditclient.Switch{}
 	grpcOpts := []grpcserver.Option{
+		grpcserver.WithAfterAuthUnary(auditclient.Interceptor{Rules: audit.Rules, Emitter: auditSwitch}.Unary()),
 		grpcserver.WithLogger(log),
 		grpcserver.WithMetrics(rpc),
 		grpcserver.WithReflection(cfg.IsLocal()),
@@ -109,7 +117,7 @@ func main() {
 	var registrar permsync.Registrar
 	// The exchange client of this service: it signs in as workspace-dev to call identity (permissions) and billing (guard).
 	var exch *tokenexchange.Client
-	if cfg.IdentityAddr != "" || cfg.BillingAddr != "" {
+	if cfg.IdentityAddr != "" || cfg.BillingAddr != "" || cfg.FinanceAddr != "" || cfg.IntegrationAddr != "" || cfg.AuditAddr != "" {
 		tokenClient, err := tlsconfig.HTTPClientForURL(cfg.TokenURL, cfg.ClientTLS(), 5*time.Second)
 		if err != nil {
 			log.Fatal("token endpoint tls", zap.Error(err))
@@ -117,6 +125,24 @@ func main() {
 		exch, err = tokenexchange.New(tokenexchange.Config{TokenURL: cfg.TokenURL, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, HTTPClient: tokenClient})
 		if err != nil {
 			log.Fatal("token exchange", zap.Error(err))
+		}
+	}
+	{
+		var tokens grpcclient.TokenProvider
+		if exch != nil {
+			tokens = exch
+		}
+		em, closeAudit, err := auditclient.Connect(ctx, auditclient.ConnectConfig{
+			Addr: cfg.AuditAddr, Audience: cfg.AuditAudience, Insecure: cfg.AuditInsecure, TLS: cfg.ClientTLS(),
+			Tokens: tokens, Client: auditclient.Config{Service: "workspace", Registerer: reg}, Logger: log, Pool: st.Pool(),
+		})
+		if err != nil {
+			log.Fatal("audit client", zap.Error(err))
+		}
+		defer closeAudit()
+		auditSwitch.Set(em)
+		if cfg.AuditAddr == "" {
+			log.Warn("AUDIT_ADDR is not set: the actions of the workspace API are not recorded in the audit log")
 		}
 	}
 	if cfg.IdentityAddr != "" {
@@ -141,8 +167,34 @@ func main() {
 		}
 		defer billingConn.Close()
 		svc.WithBilling(billingclient.New(billingConn), log)
+		svc.WithBillingReset(billingclient.NewResetClient(billingConn))
 	} else {
-		log.Warn("WORKSPACE_BILLING_ADDR is not set: members who own shared bills may leave a workspace")
+		log.Warn("WORKSPACE_BILLING_ADDR is not set: members who own shared bills may leave a workspace, and a personal workspace cannot be reset")
+	}
+	// Finance and integration: only the reset of a personal workspace calls them (ResetWorkspace is refused without them).
+	if cfg.FinanceAddr != "" {
+		financeConn, err := grpcclient.Dial(ctx, cfg.FinanceAddr, append(clientTLS(cfg.FinanceInsecure, cfg),
+			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.FinanceInsecure),
+			grpcclient.WithServiceToken(exch, cfg.FinanceAudience))...)
+		if err != nil {
+			log.Fatal("finance client", zap.Error(err))
+		}
+		defer financeConn.Close()
+		svc.WithFinance(financeclient.NewResetClient(financeConn))
+	} else {
+		log.Warn("WORKSPACE_FINANCE_ADDR is not set: a personal workspace cannot be reset")
+	}
+	if cfg.IntegrationAddr != "" {
+		integrationConn, err := grpcclient.Dial(ctx, cfg.IntegrationAddr, append(clientTLS(cfg.IntegrationInsecure, cfg),
+			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.IntegrationInsecure),
+			grpcclient.WithServiceToken(exch, cfg.IntegrationAudience))...)
+		if err != nil {
+			log.Fatal("integration client", zap.Error(err))
+		}
+		defer integrationConn.Close()
+		svc.WithIntegration(integrationclient.NewResetClient(integrationConn))
+	} else {
+		log.Warn("WORKSPACE_INTEGRATION_ADDR is not set: a personal workspace cannot be reset")
 	}
 
 	lis, err := net.Listen("tcp", cfg.Addr())

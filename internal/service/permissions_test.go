@@ -22,7 +22,7 @@ func TestPermissionsOfTheMethods(t *testing.T) {
 	cases := map[string]string{
 		"ListWorkspaces": "workspace:workspace:read", "GetMembership": "workspace:workspace:read",
 		"ListMembers": "workspace:workspace:read", "ListInvites": "workspace:workspace:read",
-		"CreateWorkspace": "workspace:workspace:write", "CreateInvite": "workspace:workspace:write",
+		"CreateWorkspace": "workspace:workspace:write", "ResetWorkspace": "workspace:workspace:write", "CreateInvite": "workspace:workspace:write",
 		"AcceptInvite": "workspace:workspace:write", "TransferOwnership": "workspace:workspace:write",
 		"GetWorkspaceLimits": "workspace:limits:read", "ListUserLimits": "workspace:limits:read", "GetUserLimit": "workspace:limits:read",
 		"SetWorkspaceLimits": "workspace:limits:write", "SetUserLimit": "workspace:limits:write",
