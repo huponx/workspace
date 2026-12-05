@@ -75,44 +75,33 @@ func (s *Store) SetGlobalFamilies(ctx context.Context, n int, by string) error {
 	return err
 }
 
-const userLimitSelect = `SELECT u.id::text, u.email, COALESCE(u.name, ''), COALESCE(l.max_families, 0),
-	(SELECT count(*) FROM workspace_members m JOIN workspace_workspaces w ON w.id = m.workspace_id WHERE m.user_id = u.id AND w.kind = 'family')::int
-	FROM identity_users u LEFT JOIN workspace_user_limits l ON l.user_id = u.id`
-
-// GetUserLimit returns the limit of one user, ErrNotFound for an unknown user.
+// GetUserLimit returns the limit of one user (MaxFamilies 0: none of their own) and the families they are in. Whether
+// the user exists is for the caller to check (identity); Email and Name stay empty.
 func (s *Store) GetUserLimit(ctx context.Context, userID string) (UserLimit, error) {
-	var l UserLimit
-	err := s.pool.QueryRow(ctx, userLimitSelect+` WHERE u.id::text = $1`, userID).Scan(&l.UserID, &l.Email, &l.Name, &l.MaxFamilies, &l.Used)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return l, ErrNotFound
-	}
+	l := UserLimit{UserID: userID}
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE((SELECT max_families FROM workspace_user_limits WHERE user_id::text = $1), 0),
+		(SELECT count(*) FROM workspace_members m JOIN workspace_workspaces w ON w.id = m.workspace_id
+			WHERE m.user_id::text = $1 AND w.kind = 'family')::int`, userID).Scan(&l.MaxFamilies, &l.Used)
 	return l, err
 }
 
-// SetUserLimit sets the limit of one user; 0 removes it. ErrNotFound for an unknown user.
+// SetUserLimit sets the limit of one user; 0 removes it. The caller checked that the user exists.
 func (s *Store) SetUserLimit(ctx context.Context, userID string, n int, by string) error {
 	if n == 0 {
-		if _, err := s.GetUserLimit(ctx, userID); err != nil {
-			return err
-		}
 		_, err := s.pool.Exec(ctx, `DELETE FROM workspace_user_limits WHERE user_id::text = $1`, userID)
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `INSERT INTO workspace_user_limits (user_id, max_families, set_by)
-		SELECT id, $2, $3 FROM identity_users WHERE id::text = $1
+	_, err := s.pool.Exec(ctx, `INSERT INTO workspace_user_limits (user_id, max_families, set_by) VALUES ($1::uuid, $2, $3::uuid)
 		ON CONFLICT (user_id) DO UPDATE SET max_families = EXCLUDED.max_families, set_by = EXCLUDED.set_by, updated_at = now()`, userID, n, by)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return err
 }
 
 // ListUserLimits lists the users with a limit of their own, by user id, after the given id (the keyset of a page).
+// Email and Name stay empty (identity).
 func (s *Store) ListUserLimits(ctx context.Context, after string, size int) ([]UserLimit, error) {
-	rows, err := s.pool.Query(ctx, userLimitSelect+` WHERE l.user_id IS NOT NULL AND ($1 = '' OR u.id::text > $1) ORDER BY u.id::text LIMIT $2`, after, size)
+	rows, err := s.pool.Query(ctx, `SELECT l.user_id::text, l.max_families,
+		(SELECT count(*) FROM workspace_members m JOIN workspace_workspaces w ON w.id = m.workspace_id WHERE m.user_id = l.user_id AND w.kind = 'family')::int
+		FROM workspace_user_limits l WHERE ($1 = '' OR l.user_id::text > $1) ORDER BY l.user_id::text LIMIT $2`, after, size)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +109,7 @@ func (s *Store) ListUserLimits(ctx context.Context, after string, size int) ([]U
 	var out []UserLimit
 	for rows.Next() {
 		var l UserLimit
-		if err := rows.Scan(&l.UserID, &l.Email, &l.Name, &l.MaxFamilies, &l.Used); err != nil {
+		if err := rows.Scan(&l.UserID, &l.MaxFamilies, &l.Used); err != nil {
 			return nil, err
 		}
 		out = append(out, l)

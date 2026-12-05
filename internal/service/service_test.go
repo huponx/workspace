@@ -11,14 +11,19 @@ import (
 
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/authn"
+	"github.com/huponx/gocommon/billingclient"
+	"github.com/huponx/gocommon/financeclient"
+	"github.com/huponx/gocommon/identityclient"
+	"github.com/huponx/gocommon/integrationclient"
 	workspacev1 "github.com/huponx/protogen/go/workspace/v1"
 	"github.com/huponx/workspace/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 )
 
-// These tests need a database migrated to V53 or later: WORKSPACE_TEST_POSTGRES_URL. They create their own users and
-// delete everything they made.
+// These tests need a database migrated to V53 or later: WORKSPACE_TEST_POSTGRES_URL. The users are in a fake identity
+// directory (the service never reads identity tables); the services that keep data in a workspace are fakes. The tests
+// delete every workspace they made.
 
 type mailbox struct {
 	mu   sync.Mutex
@@ -44,6 +49,9 @@ type env struct {
 	svc  *Service
 	mail *mailbox
 	pfx  string
+	// ids of the users made by user(), their workspaces are deleted at the end
+	users []string
+	idn   *identityclient.Fake
 }
 
 func newEnv(t *testing.T) *env {
@@ -58,16 +66,18 @@ func newEnv(t *testing.T) *env {
 	}
 	t.Cleanup(pool.Close)
 	mb := &mailbox{}
-	e := &env{t: t, pool: pool, mail: mb, pfx: fmt.Sprintf("wst%d", time.Now().UnixNano())}
+	e := &env{t: t, pool: pool, mail: mb, pfx: fmt.Sprintf("wst%d", time.Now().UnixNano()), idn: identityclient.NewFake()}
 	e.svc = New(store.NewFromPool(pool), Config{
 		Link: func(tok string) string { return "https://money.test/join/" + tok }, InviteTTL: time.Hour,
 		MaxFamilies: 3, MaxMembers: 4, InvitesPerDay: 6,
-	}, mb)
+	}, mb).WithIdentity(e.idn).
+		WithFinance(financeclient.NewFakeResetter()).WithBillingReset(billingclient.NewFakeResetter()).WithIntegration(integrationclient.NewFakeResetter())
 	t.Cleanup(func() {
 		ctx := context.Background()
-		// the workspaces of the test users go first (their personal ones and the families they own)
-		_, _ = pool.Exec(ctx, `DELETE FROM workspace_workspaces WHERE created_by IN (SELECT id FROM identity_users WHERE email LIKE $1)`, e.pfx+"%")
-		_, _ = pool.Exec(ctx, `DELETE FROM identity_users WHERE email LIKE $1`, e.pfx+"%")
+		// the workspaces of the test users (their personal ones and the families they made); the rows of the members,
+		// the invitations and the limits go with them or are removed by user
+		_, _ = pool.Exec(ctx, `DELETE FROM workspace_workspaces WHERE created_by::text = ANY ($1)`, e.users)
+		_, _ = pool.Exec(ctx, `DELETE FROM workspace_user_limits WHERE user_id::text = ANY ($1)`, e.users)
 	})
 	return e
 }
@@ -76,13 +86,24 @@ func newEnv(t *testing.T) *env {
 func (e *env) user(name string) (string, context.Context) {
 	e.t.Helper()
 	var id string
-	// accounts of the tests have verified their mailbox, unless a test says otherwise (unverifiedUser)
-	err := e.pool.QueryRow(context.Background(), `INSERT INTO identity_users (email, name, email_verified_at) VALUES ($1, $2, now()) RETURNING id::text`,
-		e.email(name), name).Scan(&id)
-	if err != nil {
+	if err := e.pool.QueryRow(context.Background(), `SELECT gen_random_uuid()::text`).Scan(&id); err != nil {
 		e.t.Fatal(err)
 	}
+	// accounts of the tests have verified their mailbox, unless a test says otherwise (e.idn.Set)
+	e.idn.Set(identityclient.User{ID: id, Email: e.email(name), Name: name, EmailVerified: true})
+	e.users = append(e.users, id)
 	return id, authn.WithPrincipal(context.Background(), &authn.Principal{Subject: id, ClientID: "gatekeeper"})
+}
+
+// setUser changes a user of the fake identity.
+func (e *env) setUser(id string, f func(*identityclient.User)) {
+	e.t.Helper()
+	u, ok, _ := identityclient.One(context.Background(), e.idn, id)
+	if !ok {
+		e.t.Fatalf("no user %s", id)
+	}
+	f(&u)
+	e.idn.Set(u)
 }
 
 func (e *env) email(name string) string { return e.pfx + "-" + name + "@example.test" }
@@ -238,7 +259,7 @@ func TestDisabledAccountCannotAcceptAnInvite(t *testing.T) {
 	id, invited := e.user("invited")
 	ws := e.family(owner, "Home")
 	r, _ := e.svc.CreateInvite(owner, &workspacev1.CreateInviteRequest{WorkspaceId: ws, Role: workspacev1.WorkspaceRole_WORKSPACE_ROLE_MEMBER, Email: e.email("invited")})
-	_, _ = e.pool.Exec(context.Background(), `UPDATE identity_users SET disabled = true WHERE id = $1`, id)
+	e.setUser(id, func(u *identityclient.User) { u.Disabled = true })
 	_, err := e.svc.AcceptInvite(invited, &workspacev1.AcceptInviteRequest{Token: tokenOf(r.Link)})
 	e.wantCode(err, codes.NotFound, "disabled account")
 }
@@ -453,7 +474,7 @@ func TestEmailInviteNeedsAVerifiedMailbox(t *testing.T) {
 	ws := e.family(owner, "Home")
 	r, _ := e.svc.CreateInvite(owner, &workspacev1.CreateInviteRequest{WorkspaceId: ws, Role: workspacev1.WorkspaceRole_WORKSPACE_ROLE_MEMBER, Email: e.email("invited")})
 	// the account has the e-mail but never proved it reads the mailbox
-	_, _ = e.pool.Exec(context.Background(), `UPDATE identity_users SET email_verified_at = NULL WHERE id = $1`, id)
+	e.setUser(id, func(u *identityclient.User) { u.EmailVerified = false })
 	_, err := e.svc.AcceptInvite(invited, &workspacev1.AcceptInviteRequest{Token: tokenOf(r.Link)})
 	e.wantCode(err, codes.NotFound, "unverified account with the invited e-mail")
 	inv, _ := e.svc.ListInvites(owner, &workspacev1.ListInvitesRequest{WorkspaceId: ws})
@@ -461,13 +482,13 @@ func TestEmailInviteNeedsAVerifiedMailbox(t *testing.T) {
 		t.Errorf("status %v, want pending", inv.Invites[0].Status)
 	}
 	// once verified it works
-	_, _ = e.pool.Exec(context.Background(), `UPDATE identity_users SET email_verified_at = now() WHERE id = $1`, id)
+	e.setUser(id, func(u *identityclient.User) { u.EmailVerified = true })
 	if _, err := e.svc.AcceptInvite(invited, &workspacev1.AcceptInviteRequest{Token: tokenOf(r.Link)}); err != nil {
 		t.Fatal(err)
 	}
 	// a link-only invitation does not need it
 	id2, other := e.user("other")
-	_, _ = e.pool.Exec(context.Background(), `UPDATE identity_users SET email_verified_at = NULL WHERE id = $1`, id2)
+	e.setUser(id2, func(u *identityclient.User) { u.EmailVerified = false })
 	l, _ := e.svc.CreateInvite(owner, &workspacev1.CreateInviteRequest{WorkspaceId: ws, Role: workspacev1.WorkspaceRole_WORKSPACE_ROLE_MEMBER})
 	if _, err := e.svc.AcceptInvite(other, &workspacev1.AcceptInviteRequest{Token: tokenOf(l.Link)}); err != nil {
 		t.Errorf("link-only: %v", err)
