@@ -17,7 +17,9 @@ import (
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/authn"
 	"github.com/huponx/gocommon/billingclient"
+	"github.com/huponx/gocommon/financeclient"
 	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/integrationclient"
 	workspacev1 "github.com/huponx/protogen/go/workspace/v1"
 	"github.com/huponx/workspace/internal/store"
 	"go.uber.org/zap"
@@ -105,8 +107,25 @@ type Service struct {
 	now    func() time.Time
 	// billing is optional: the guard that keeps a member who still owns shared bills from leaving (nil: no guard).
 	billing billingclient.Counter
-	log     *zap.Logger
+	// the services that clear their data in ResetWorkspace (nil: the reset is refused)
+	finance     financeclient.Resetter
+	billingData billingclient.Resetter
+	integration integrationclient.Resetter
+	log         *zap.Logger
 }
+
+// ResetConfirmation is what the caller of ResetWorkspace must type.
+const ResetConfirmation = "RESET"
+
+// WithFinance, WithBillingReset and WithIntegration give ResetWorkspace the services whose data it clears. The reset is
+// refused (failed precondition) until all three are set, so that it never clears only a part of the data.
+func (s *Service) WithFinance(r financeclient.Resetter) *Service { s.finance = r; return s }
+
+// WithBillingReset sets the billing service of ResetWorkspace (see WithFinance).
+func (s *Service) WithBillingReset(r billingclient.Resetter) *Service { s.billingData = r; return s }
+
+// WithIntegration sets the integration service of ResetWorkspace (see WithFinance).
+func (s *Service) WithIntegration(r integrationclient.Resetter) *Service { s.integration = r; return s }
 
 // WithBilling turns on the guard of RemoveMember and LeaveWorkspace: a member who still owns shared bills or shared
 // templates must hand them over first (reason bills_must_transfer). The guard fails open: when billing cannot be
@@ -236,6 +255,47 @@ func (s *Service) DeleteWorkspace(ctx context.Context, req *workspacev1.DeleteWo
 		return nil, mapNotFound(err)
 	}
 	return &workspacev1.DeleteWorkspaceResponse{}, nil
+}
+
+// ResetWorkspace clears the data of the personal workspace of the caller and keeps the workspace and its membership.
+// The order follows the dependencies: integration first (no new invoices come in), then billing (its reconciliation
+// does not meet the transactions of finance that are gone), finance last. The services do not share a transaction, so a
+// step that fails ends the call with its error; every step is idempotent, so the caller runs the reset again.
+func (s *Service) ResetWorkspace(ctx context.Context, req *workspacev1.ResetWorkspaceRequest) (*workspacev1.ResetWorkspaceResponse, error) {
+	_, role, kind, err := s.caller(ctx, req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if kind != store.KindPersonal {
+		return nil, apperror.FailedPrecondition("only a personal workspace can be reset")
+	}
+	if role != store.RoleOwner {
+		return nil, apperror.PermissionDenied("only the owner resets the workspace")
+	}
+	if req.GetConfirm() != ResetConfirmation {
+		return nil, apperror.InvalidArgument("confirm must be " + ResetConfirmation)
+	}
+	if s.integration == nil || s.billingData == nil || s.finance == nil {
+		return nil, apperror.FailedPrecondition("the reset is not available: finance, billing and integration are not all configured")
+	}
+	id := req.GetWorkspaceId()
+	steps := []struct {
+		name string
+		do   func(context.Context, string) error
+	}{
+		{"integration", s.integration.ResetWorkspaceData},
+		{"billing", s.billingData.ResetWorkspaceData},
+		{"finance", s.finance.ResetWorkspaceData},
+	}
+	for _, st := range steps {
+		if err := st.do(ctx, id); err != nil {
+			if s.log != nil {
+				s.log.Error("reset workspace: step failed", zap.String("workspace_id", id), zap.String("step", st.name), zap.Error(err))
+			}
+			return nil, err
+		}
+	}
+	return &workspacev1.ResetWorkspaceResponse{}, nil
 }
 
 // ---- members ----
